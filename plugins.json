@@ -215,14 +215,14 @@
   {
     "url": "https://raw.githubusercontent.com/bikinveo-hash/RepairPremium_Repo/builds/KlikXXI.cs3",
     "status": 1,
-    "version": 7,
+    "version": 8,
     "name": "KlikXXI",
     "internalName": "KlikXXI",
     "authors": [
       "aldry84"
     ],
     "description": "request @ian_hiro",
-    "fileSize": 28808,
+    "fileSize": 44181,
     "repositoryUrl": "https://github.com/bikinveo-hash/RepairPremium_Repo",
     "language": "id",
     "tvTypes": [
@@ -232,7 +232,7 @@
     ],
     "iconUrl": "https://klikxxi.me/wp-content/uploads/2024/02/cropped-site-icon-60x60.png",
     "apiVersion": 1,
-    "fileHash": "sha256-363197b8c788d050f36692626d2de20d71d9f9ce331401a2594cfef158385913"
+    "fileHash": "sha256-cf93a4054db1b693387349836ec00a93e84438919bcedd357ecfb2d29d668827"
   },
   {
     "url": "https://raw.githubusercontent.com/bikinveo-hash/RepairPremium_Repo/builds/LayarKacaProvider.cs3",
