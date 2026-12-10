@@ -352,49 +352,54 @@ class KlikXXI : MainAPI() {
                 if (getPacked(source) != null) getAndUnpack(source) else source
             }
             var emitted = false
+            val sourcesBlock = Regex("""(?is)\b["']?sources["']?\s*:\s*\[([^\[\]]*)]""")
             val sourceRegex = Regex(
                 """(?is)["']?(?:file|src)["']?\s*[:=]\s*["']([^"']+)["'](?:\s*,\s*["']?(?:label|quality)["']?\s*:\s*["']([^"']+)["'])?"""
             )
             val reverseSourceRegex = Regex(
                 """(?is)["']?(?:label|quality)["']?\s*:\s*["']([^"']+)["']\s*,\s*["']?(?:file|src)["']?\s*:\s*["']([^"']+)["']"""
             )
+            val captionBlocks = Regex(
+                """(?is)\{[^{}]*\b["']?kind["']?\s*:\s*["']captions["'][^{}]*\}"""
+            )
             val seen = mutableSetOf<String>()
             val seenSubtitles = mutableSetOf<String>()
             for (script in scripts) {
                 if (!script.contains("m3u8", true) && !script.contains("sources", true)) continue
-                for (match in sourceRegex.findAll(script)) {
-                    val mediaUrl = resolveUrl(match.groupValues[1], baseUrl) ?: continue
-                    if (!seen.add(mediaUrl)) continue
-                    emitted = true
-                    callback(newExtractorLink(name, "Lplaygo ${qualityValue(match.groupValues.getOrNull(2))}", mediaUrl,
-                        ExtractorLinkType.M3U8) {
-                        this.referer = baseUrl
-                        this.quality = qualityValue(match.groupValues.getOrNull(2))
-                    })
-                }
-                for (match in reverseSourceRegex.findAll(script)) {
-                    val mediaUrl = resolveUrl(match.groupValues[2], baseUrl) ?: continue
-                    if (!seen.add(mediaUrl)) continue
-                    emitted = true
-                    callback(newExtractorLink(name, "Lplaygo ${qualityValue(match.groupValues[1])}", mediaUrl,
-                        ExtractorLinkType.M3U8) {
-                        this.referer = baseUrl
-                        this.quality = qualityValue(match.groupValues[1])
-                    })
+                val mediaSections = sourcesBlock.findAll(script).map { it.groupValues[1] }.toList()
+                    .ifEmpty { listOf(script) }
+                for (section in mediaSections) {
+                    val sources = reverseSourceRegex.findAll(section).map { it.groupValues[2] to it.groupValues[1] } +
+                        sourceRegex.findAll(section).map { it.groupValues[1] to it.groupValues[2] }
+                    for ((source, label) in sources) {
+                        val mediaUrl = resolveUrl(source, baseUrl) ?: continue
+                        val path = URI(mediaUrl).path.orEmpty()
+                        val type = when {
+                            path.endsWith(".m3u8", ignoreCase = true) -> ExtractorLinkType.M3U8
+                            path.endsWith(".mp4", ignoreCase = true) -> ExtractorLinkType.VIDEO
+                            else -> continue
+                        }
+                        if (!seen.add(mediaUrl)) continue
+                        val quality = qualityValue(label)
+                        val linkName = if (quality == Qualities.Unknown.value) "Lplaygo" else "Lplaygo ${quality}p"
+                        callback(newExtractorLink(name, linkName, mediaUrl, type) {
+                            this.referer = baseUrl
+                            this.quality = quality
+                        })
+                        emitted = true
+                    }
                 }
 
-                val captionBlocks = Regex(
-                    """(?is)\{[^{}]*["']kind["']\s*:\s*["']captions["'][^{}]*\}"""
-                ).findAll(script)
-                for (block in captionBlocks) {
-                    val file = Regex("""(?is)["']file["']\s*:\s*["']([^"']+)"""")
+                for (block in captionBlocks.findAll(script)) {
+                    val file = Regex("""(?is)\b["']?file["']?\s*:\s*["']([^"']+)["']""")
                         .find(block.value)?.groupValues?.get(1) ?: continue
-                    val label = Regex("""(?is)["']label["']\s*:\s*["']([^"']+)"""")
+                    val label = Regex("""(?is)\b["']?label["']?\s*:\s*["']([^"']+)["']""")
                         .find(block.value)?.groupValues?.get(1) ?: "Unknown"
-                    resolveUrl(file, baseUrl)?.let {
-                        if (seenSubtitles.add("$label\u0000$it")) {
-                            subtitleCallback(newSubtitleFile(label, it))
-                        }
+                    val subtitleUrl = resolveUrl(file, baseUrl) ?: continue
+                    val filename = URI(subtitleUrl).path.orEmpty().substringAfterLast('/')
+                    if (filename.equals("empty.srt", ignoreCase = true)) continue
+                    if (seenSubtitles.add("$label\u0000$subtitleUrl")) {
+                        subtitleCallback(newSubtitleFile(label, subtitleUrl))
                     }
                 }
             }
