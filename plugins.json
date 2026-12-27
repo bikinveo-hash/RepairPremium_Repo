@@ -298,13 +298,13 @@
   {
     "url": "https://raw.githubusercontent.com/bikinveo-hash/RepairPremium_Repo/builds/Moviebox.cs3",
     "status": 1,
-    "version": 24,
+    "version": 25,
     "name": "Moviebox",
     "internalName": "Moviebox",
     "authors": [
       "aldry84"
     ],
-    "fileSize": 122372,
+    "fileSize": 130921,
     "repositoryUrl": "https://github.com/bikinveo-hash/RepairPremium_Repo",
     "language": "id",
     "tvTypes": [
@@ -314,7 +314,7 @@
     ],
     "iconUrl": "https://moviebox.ph/favicon.ico",
     "apiVersion": 1,
-    "fileHash": "sha256-80a2329b6224aebafae628b1fca257277c52d5795c87ae38a842aec536eb3998"
+    "fileHash": "sha256-d84d23173fb6061891961ba4b757f6360c1e1fb717933cb7f1300761c236a2b5"
   },
   {
     "url": "https://raw.githubusercontent.com/bikinveo-hash/RepairPremium_Repo/builds/NgeFilm.cs3",
