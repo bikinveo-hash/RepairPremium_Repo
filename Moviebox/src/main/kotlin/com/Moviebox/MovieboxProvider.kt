@@ -1020,6 +1020,8 @@ class MovieBoxProvider : MainAPI() {
         var legacyBootstrapAttempted = false
         val choices = linkedMapOf<String, PlaybackChoice>()
         val captionIds = linkedMapOf<Pair<String, String>, String>()
+        val captionFormats = mutableMapOf<Pair<String, String>, String>()
+        val detailPaths = mutableMapOf<String, String>()
         val subtitleUrls = linkedSetOf<String>()
         val validatedUrls = mutableMapOf<String, MovieboxPlayback.Format>()
         val failedUrls = mutableSetOf<String>()
@@ -1038,20 +1040,14 @@ class MovieBoxProvider : MainAPI() {
             }
             return normalBearer
         }
-        fun webHeaders(host: String, referer: String): Map<String, String> =
-            mutableMapOf(
-                    "User-Agent" to MovieboxPlayback.WEB_UA,
-                    "Referer" to referer,
-                    "Accept" to "application/json",
-                    "x-client-info" to "{\"timezone\":\"Asia/Calcutta\"}",
-                    "x-request-lang" to "en",
-                    "x-source" to "",
-                )
-                .apply {
-                    // API bearer is never forwarded to third-party web aliases or media.
-                    if (host == "https://h5-api.aoneroom.com" && modernBearer != null)
-                        put("Authorization", "Bearer $modernBearer")
-                }
+        fun h5SessionHeaders(host: String, referer: String): Headers =
+            MovieboxPlayback.h5Headers(
+                referer,
+                // API bearer is never forwarded to third-party web aliases or media.
+                if (host == MovieboxPlayback.webDomains.first() && modernBearer != null)
+                    "Bearer $modernBearer"
+                else null,
+            )
         suspend fun metadata(subject: String): JSONObject? {
             val url = "$api/wefeed-mobile-bff/subject-api/get?subjectId=$subject"
             var response = playbackRequest(url, modernPlaybackHeaders(url, modernBearer))
@@ -1076,10 +1072,15 @@ class MovieBoxProvider : MainAPI() {
                     }
             }
             // Public H5 detail uses the same exact subject identity; never search/fuzzy-match
-            // another title.
+            // another title. The H5 endpoint requires the browser fetch-patch headers.
             val host = MovieboxPlayback.webDomains.first()
             val webUrl = "$host/wefeed-h5api-bff/detail?subjectId=$subject"
-            val web = playbackRequest(webUrl, webHeaders(host, "$host/"))
+            val web =
+                MovieboxPlayback.h5Get(
+                    webUrl,
+                    h5SessionHeaders(host, "${MovieboxPlayback.WEB_PAGE_HOST}/"),
+                )
+            Log.d(TAG, "[PLAYBACK-H5] detail subject=$subject HTTP=${web?.first}")
             return MovieboxPlayback.metadata(web?.takeIf { it.first == 200 }?.second, subject)
         }
 
@@ -1171,8 +1172,17 @@ class MovieBoxProvider : MainAPI() {
                 }
                 validatedUrls[cacheKey] = valid.format
                 val captionKey = subject to stream.id
-                if (stream.id.isNotBlank() && captionKey !in captionIds)
+                if (stream.id.isNotBlank() && captionKey !in captionIds) {
                     captionIds[captionKey] = stream.audio
+                    captionFormats[captionKey] =
+                        when {
+                            valid.format == MovieboxPlayback.Format.DASH ||
+                                stream.format.equals("DASH", true) -> "DASH"
+                            valid.format == MovieboxPlayback.Format.HLS ||
+                                stream.format.equals("HLS", true) -> "HLS"
+                            else -> "MP4"
+                        }
+                }
                 val key = MovieboxPlayback.key(stream)
                 if (key in choices) continue
                 choices[key] = PlaybackChoice(stream, headers, referer, valid.format)
@@ -1233,6 +1243,7 @@ class MovieBoxProvider : MainAPI() {
                 TAG,
                 "[PLAYBACK-H5] subject=$subject metadata=${meta != null} detailPathAvailable=${path.isNotBlank()} se=$se ep=$ep",
             )
+            if (path.isNotBlank()) detailPaths[subject] = path
             val encodedPath = URLEncoder.encode(path, "UTF-8")
             val webDetail = MovieboxPlayback.text(detail, "detailUrl")
             val fromDetail =
@@ -1251,15 +1262,20 @@ class MovieBoxProvider : MainAPI() {
                 val url =
                     "$host/wefeed-h5api-bff/subject/play?${query(subject)}&detailPath=$encodedPath" +
                         "&streamSignType=1&supportCodecs%5Bhevc%5D=1&supportCodecs%5Bh264%5D=1"
+                // The play endpoint ignores/rejects play-host referers; browser pages live on
+                // movieboxhd.net and media CDNs accept that same page origin.
                 val referer =
-                    "$host/movies/$encodedPath?id=$subject&type=/movie/detail&detailSe=&detailEp=&lang=en"
-                val response = playbackRequest(url, webHeaders(host, referer)) ?: continue
+                    "${MovieboxPlayback.WEB_PAGE_HOST}/movies/$encodedPath?id=$subject" +
+                        "&type=/movie/detail&detailSe=&detailEp=&lang=en"
+                val response =
+                    MovieboxPlayback.h5Get(url, h5SessionHeaders(host, referer)) ?: continue
+                Log.d(TAG, "[PLAYBACK-H5] play host=${URI(host).host} subject=$subject HTTP=${response.first}")
                 if (
                     response.first == 200 &&
                         collectStreams(
                             response.second,
                             subject,
-                            host,
+                            MovieboxPlayback.WEB_PAGE_HOST,
                             referer,
                             audio,
                             if (subject == selected.subjectId) originalLanguage else "",
@@ -1307,6 +1323,20 @@ class MovieBoxProvider : MainAPI() {
         // unchanged.
         for ((identity, audio) in captionIds) {
             val (subject, stream) = identity
+            val suffix =
+                audio.takeIf { it.isNotBlank() }
+                    ?.let { " (${MovieboxPlayback.audioName(it)})" }
+                    .orEmpty()
+            var hasCaptions = false
+            suspend fun emit(raw: String) {
+                val entries = MovieboxPlayback.captionEntries(raw)
+                if (entries.isEmpty()) return
+                hasCaptions = true
+                entries.forEach { (language, url) ->
+                    if (subtitleUrls.add(url))
+                        subtitleCallback(newSubtitleFile(language + suffix, url))
+                }
+            }
             val params =
                 listOf(
                     "get-stream-captions" to
@@ -1331,21 +1361,37 @@ class MovieBoxProvider : MainAPI() {
                 }
                 if (response == null || response.first != 200) continue
                 try {
-                    MovieboxPlayback.captionEntries(response.second).forEach { (language, url) ->
-                        if (subtitleUrls.add(url))
-                            subtitleCallback(
-                                newSubtitleFile(
-                                    language +
-                                        audio
-                                            .takeIf { it.isNotBlank() }
-                                            ?.let { " (${MovieboxPlayback.audioName(it)})" }
-                                            .orEmpty(),
-                                    url,
-                                )
-                            )
-                    }
+                    emit(response.second)
                 } catch (_: Exception) {
                     Log.d(TAG, "[SUBTITLE] invalid $endpoint response")
+                }
+            }
+            // The H5 caption endpoint is keyed by the stream resource ID and playback format.
+            if (!hasCaptions) {
+                val detailPath = detailPaths[subject].orEmpty()
+                val captionFormat = captionFormats[identity]
+                if (detailPath.isNotBlank() && !captionFormat.isNullOrBlank()) {
+                    val encodedPath = URLEncoder.encode(detailPath, "UTF-8")
+                    val captionReferer =
+                        "${MovieboxPlayback.WEB_PAGE_HOST}/movies/$encodedPath?id=$subject" +
+                            "&type=/movie/detail&detailSe=&detailEp=&lang=en"
+                    val captionUrl =
+                        "${MovieboxPlayback.WEB_PAGE_HOST}/wefeed-h5api-bff/subject/caption" +
+                            "?format=$captionFormat&id=${URLEncoder.encode(stream,"UTF-8")}" +
+                            "&subjectId=$subject&detailPath=$encodedPath"
+                    val response =
+                        MovieboxPlayback.h5Get(
+                            captionUrl,
+                            h5SessionHeaders(MovieboxPlayback.WEB_PAGE_HOST, captionReferer),
+                        )
+                    if (response?.first == 200) {
+                        try {
+                            emit(response.second)
+                        } catch (_: Exception) {
+                            Log.d(TAG, "[SUBTITLE] invalid H5 caption response")
+                        }
+                    }
+                    Log.d(TAG, "[SUBTITLE] H5 subject=$subject HTTP=${response?.first}")
                 }
             }
         }
@@ -1404,6 +1450,7 @@ class MovieBoxProvider : MainAPI() {
 internal object MovieboxPlayback {
     const val WEB_UA =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36"
+    const val WEB_PAGE_HOST = "https://movieboxhd.net"
     val webDomains =
         listOf(
             "https://h5-api.aoneroom.com",
@@ -1414,6 +1461,115 @@ internal object MovieboxPlayback {
             "https://netnaija.film",
             "https://movieboxhd.net",
         )
+    private const val H5_CLIENT_INFO = "{\"timezone\":\"Asia/Calcutta\"}"
+    private const val H5_GUARD_URL = "h5sec\u00a0"
+    private const val H5_GUARD_THIEF = "everyday\u00a0"
+
+    /** Exact H5 browser headers; the trailing NBSP values are required by the play endpoint. */
+    fun h5Headers(referer: String, authorization: String? = null): Headers {
+        val values =
+            mutableListOf(
+                "User-Agent",
+                WEB_UA,
+                "Referer",
+                referer,
+                "Accept",
+                "application/json",
+                "x-client-info",
+                H5_CLIENT_INFO,
+                "x-request-lang",
+                "en",
+                "x-source",
+                "",
+                "x-fetc-url",
+                H5_GUARD_URL,
+                "x-fetch-thief",
+                H5_GUARD_THIEF,
+            )
+        if (
+            !authorization.isNullOrBlank() &&
+                !authorization.contains('\r') &&
+                !authorization.contains('\n')
+        ) {
+            values += "Authorization"
+            values += authorization
+        }
+        return rawHeaders(values)
+    }
+
+    private fun rawHeaders(values: List<String>): Headers {
+        // OkHttp's Headers.Builder trims trailing Unicode whitespace, including U+00A0.
+        // The JVM header constructor keeps the exact bytes sent by the browser fetch patch.
+        return try {
+            if (values.size % 2 != 0 || values.any { it.contains('\r') || it.contains('\n') })
+                throw IllegalArgumentException("invalid header")
+            val constructor =
+                Headers::class.java.getDeclaredConstructor(Array<String>::class.java)
+            constructor.newInstance(values.toTypedArray()) as Headers
+        } catch (e: Exception) {
+            Log.e("MovieBox", "[PLAYBACK-H5] gagal menyusun header: ${e.javaClass.simpleName}")
+            try {
+                Headers.Builder()
+                    .apply {
+                        for (i in values.indices step 2) {
+                            val name = values[i]
+                            val value = values.getOrNull(i + 1) ?: continue
+                            if (
+                                name.isNotBlank() &&
+                                    !name.contains('\r') &&
+                                    !name.contains('\n') &&
+                                    !value.contains('\r') &&
+                                    !value.contains('\n')
+                            )
+                                add(name, value)
+                        }
+                    }
+                    .build()
+            } catch (_: Exception) {
+                Headers.Builder().build()
+            }
+        }
+    }
+
+    private val h5Client: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
+    suspend fun h5Get(url: String, headers: Headers): Pair<Int, String>? =
+        suspendCancellableCoroutine { cont ->
+            val request =
+                try {
+                    Request.Builder().url(url).headers(headers).build()
+                } catch (_: Exception) {
+                    if (cont.isActive) cont.resume(null)
+                    return@suspendCancellableCoroutine
+                }
+            val call = h5Client.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(
+                object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) cont.resume(null)
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        val result =
+                            try {
+                                response.use { r -> r.code to r.body.string() }
+                            } catch (_: Exception) {
+                                null
+                            }
+                        if (cont.isActive) cont.resume(result)
+                    }
+                }
+            )
+        }
 
     enum class Format {
         DASH,
@@ -1464,16 +1620,19 @@ internal object MovieboxPlayback {
             false
         }
 
+    private val noticePath =
+        Regex("""/other/\d{4}/\d{2}/\d{2}/""", RegexOption.IGNORE_CASE)
+
     fun notice(url: String): Boolean =
-        listOf(
-                "b164fbfb4347792950bdfbfb563d39d9",
-                "1c7de0bd3393702d9191801f15f88f8d",
-                "9a0461bc39da389663bf3dbb17091d3f",
-                "/other/2026/09/",
-                "/notice.mp4",
-                "upgrade-notice",
-            )
-            .any { url.contains(it, true) }
+        noticePath.containsMatchIn(url) ||
+            listOf(
+                    "b164fbfb4347792950bdfbfb563d39d9",
+                    "1c7de0bd3393702d9191801f15f88f8d",
+                    "9a0461bc39da389663bf3dbb17091d3f",
+                    "/notice.mp4",
+                    "upgrade-notice",
+                )
+                .any { url.contains(it, true) }
 
     fun matches(o: JSONObject, subject: String, se: Int, ep: Int): Boolean =
         (text(o, "subjectId").let { it.isEmpty() || it == subject }) &&
@@ -1842,7 +2001,10 @@ internal object MovieboxPlayback {
         val root = JSONObject(raw)
         if (root.has("code") && root.optInt("code", -1) != 0) return emptyList()
         val data = root.optJSONObject("data") ?: return emptyList()
-        return objects(data.optJSONArray("extCaptions")).mapNotNull {
+        val entries =
+            data.optJSONArray("extCaptions")?.takeIf { it.length() > 0 }
+                ?: data.optJSONArray("captions")
+        return objects(entries).mapNotNull {
             val url = text(it, "url")
             if (!http(url)) null
             else
