@@ -11,6 +11,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Headers
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -28,6 +29,7 @@ import java.net.URI
 /** Local port of Moviebox H5 at 4a4d272. No catalog UI, plugin registration or cross-module state. */
 internal class AdiDrakorMovieboxEngine(private val name: String, private val tmdbApiKey: String? = null) {
     private val catalogCache = AdiDrakorMovieboxMapping.CatalogCache()
+    private val pathCache = mutableMapOf<String, Pair<Long, String>>()
     private val mainUrl = "https://api3.aoneroom.com"
     companion object {
         private const val TAG = "AdiDrakorMovieboxEngine"
@@ -395,7 +397,9 @@ internal class AdiDrakorMovieboxEngine(private val name: String, private val tmd
         val subjectId: String,
         val se: Int,
         val ep: Int,
-        val subjectType: Int = 1
+        val subjectType: Int = 1,
+        val title: String? = null,
+        val detailPath: String? = null
     )
 
     fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
@@ -432,6 +436,74 @@ internal class AdiDrakorMovieboxEngine(private val name: String, private val tmd
         null
     }
 
+    private fun safeDetailPath(value: String?, subject: String): String {
+        if (value.isNullOrBlank()) return ""
+        val clean = value.trim()
+        val reserved = setOf("detail", "movies", "moviedetail", "download-app")
+        if (clean.matches(Regex("[A-Za-z0-9_-]{1,220}")) && clean !in reserved) return clean
+        return try {
+            val uri = URI(clean)
+            if (uri.rawAuthority != null && !uri.isAbsolute) return ""
+            val allowed = (AdiDrakorMovieboxPlayback.webDomains + "https://moviebox.ph")
+                .mapNotNull { URI(it).host?.lowercase() }.toSet()
+            if (uri.isAbsolute && (uri.scheme != "https" ||
+                uri.host?.lowercase() !in allowed || uri.userInfo != null ||
+                uri.port !in listOf(-1, 443))) return ""
+            if (uri.rawFragment != null) return ""
+            val declared = uri.rawQuery.orEmpty().split('&')
+                .filter { it.substringBefore('=') == "id" }.map { it.substringAfter('=', "") }
+            if (declared.any { it != subject }) return ""
+            val segment = uri.path.orEmpty().trimEnd('/').substringAfterLast('/')
+            if (segment.matches(Regex("[A-Za-z0-9_-]{1,220}")) && segment !in reserved) segment else ""
+        } catch (_: Exception) { "" }
+    }
+
+    /** Validate API/catalog paths and preserve verified exact-subject fallback slugs. */
+    private fun knownPath(detail: JSONObject, subject: String): String {
+        val declared = AdiDrakorMovieboxPlayback.text(detail, "subjectId")
+        if (declared.isNotBlank() && declared != subject) return ""
+        val explicit = AdiDrakorMovieboxPlayback.text(detail, "detailPath")
+            .ifBlank { AdiDrakorMovieboxPlayback.text(detail, "detailUrl") }
+        return if (explicit.isNotBlank()) safeDetailPath(explicit, subject)
+        else safeDetailPath(AdiDrakorMovieboxPlayback.detailPath(detail, subject), subject)
+    }
+
+    private fun hasExplicitPath(detail: JSONObject, subject: String): Boolean =
+        AdiDrakorMovieboxPlayback.text(detail, "detailPath")
+            .ifBlank { AdiDrakorMovieboxPlayback.text(detail, "detailUrl") }.isNotBlank() &&
+            knownPath(detail, subject).isNotBlank()
+
+    /** Public catalog redirects to the active web alias; API and media keep their own rules. */
+    private suspend fun catalogRequest(url: String): String? {
+        val hosts = (AdiDrakorMovieboxPlayback.webDomains + "https://moviebox.ph")
+            .mapNotNull { URI(it).host?.lowercase() }.toSet()
+        var current = url
+        return try {
+            repeat(4) {
+                val uri = URI(current)
+                val path = uri.path.orEmpty()
+                if (uri.scheme != "https" || uri.host?.lowercase() !in hosts ||
+                    uri.userInfo != null || uri.port !in listOf(-1, 443) || uri.rawFragment != null ||
+                    !(path == "/web/searchResult" ||
+                        (path.startsWith("/moviedetail/") &&
+                            path.removePrefix("/moviedetail/").matches(Regex("[A-Za-z0-9_-]{1,220}")))))
+                    return null
+                val response = app.get(
+                    current,
+                    headers = mapOf("User-Agent" to AdiDrakorMovieboxPlayback.WEB_UA, "Referer" to "https://${uri.host}/"),
+                    timeout = 4, allowRedirects = false,
+                )
+                Log.d(TAG, "[CATALOG] ${uri.host} HTTP=${response.code}")
+                if (response.code == 200) return response.text.takeIf { it.length <= 2_000_000 }
+                if (response.code !in listOf(301, 302, 303, 307, 308)) return null
+                val location = response.headers["Location"] ?: return null
+                current = uri.resolve(location).toString()
+            }
+            null
+        } catch (e: CancellationException) { throw e
+        } catch (_: Exception) { null }
+    }
+
     private data class PlaybackChoice(
         val stream: AdiDrakorMovieboxPlayback.Stream,
         val headers: Map<String,String>,
@@ -461,6 +533,8 @@ internal class AdiDrakorMovieboxEngine(private val name: String, private val tmd
         var legacyBootstrapAttempted = false
         val choices = linkedMapOf<String, PlaybackChoice>()
         val captionIds = linkedMapOf<Pair<String, String>, String>()
+        val captionFormats = mutableMapOf<Pair<String, String>, String>()
+        val detailPaths = mutableMapOf<String, String>()
         val subtitleUrls = linkedSetOf<String>()
         val validatedUrls = mutableMapOf<String, AdiDrakorMovieboxPlayback.Format>()
         val failedUrls = mutableSetOf<String>()
@@ -473,36 +547,92 @@ internal class AdiDrakorMovieboxEngine(private val name: String, private val tmd
             }
             return normalBearer
         }
-        fun webHeaders(host: String, referer: String): Map<String, String> =
-            mutableMapOf("User-Agent" to AdiDrakorMovieboxPlayback.WEB_UA,"Referer" to referer,
-                "Accept" to "application/json","x-client-info" to "{\"timezone\":\"Asia/Calcutta\"}",
-                "x-request-lang" to "en","x-source" to "").apply {
+        fun h5SessionHeaders(host: String, referer: String): Headers =
+            AdiDrakorMovieboxPlayback.h5Headers(
+                referer,
                 // API bearer is never forwarded to third-party web aliases or media.
-                if (host == "https://h5-api.aoneroom.com" && modernBearer != null)
-                    put("Authorization", "Bearer $modernBearer")
-            }
+                if (host == AdiDrakorMovieboxPlayback.webDomains.first() && modernBearer != null)
+                    "Bearer $modernBearer"
+                else null,
+            )
         suspend fun metadata(subject: String): JSONObject? {
-            metadataContext[subject]?.takeIf { AdiDrakorMovieboxPlayback.text(it,"subjectId")==subject }?.let { return it }
-            val url = "$api/wefeed-mobile-bff/subject-api/get?subjectId=$subject"
-            var response = playbackRequest(url,modernPlaybackHeaders(url,modernBearer))
-            if (response?.first in listOf(401,441)) {
-                modernBearer = fetchModernPlaybackBearer()
-                response = playbackRequest(url,modernPlaybackHeaders(url,modernBearer))
+            val provided = metadataContext[subject]?.takeIf { AdiDrakorMovieboxPlayback.text(it,"subjectId")==subject }
+            if (provided != null && hasExplicitPath(provided,subject)) return provided
+            var base = provided
+            if (base == null) {
+                val url = "$api/wefeed-mobile-bff/subject-api/get?subjectId=$subject"
+                var response = playbackRequest(url,modernPlaybackHeaders(url,modernBearer))
+                if (response?.first in listOf(401,441)) {
+                    modernBearer = fetchModernPlaybackBearer()
+                    response = playbackRequest(url,modernPlaybackHeaders(url,modernBearer))
+                }
+                base = AdiDrakorMovieboxPlayback.metadata(response?.takeIf { it.first == 200 }?.second,subject)
+                if (base == null) {
+                    // Preserve the established catalog session as a metadata fallback. Do not request play-info.
+                    val bearer = legacyBearer()
+                    if (bearer != null) {
+                        val ts = System.currentTimeMillis().toString()
+                        val path = URI(url).let { it.rawPath + "?" + it.rawQuery }
+                        response = playbackRequest(url,headersFor(ts,generateSignature("GET",path,ts),bearer))
+                        base = AdiDrakorMovieboxPlayback.metadata(response?.takeIf { it.first == 200 }?.second,subject)
+                    }
+                }
             }
-            AdiDrakorMovieboxPlayback.metadata(response?.takeIf { it.first == 200 }?.second,subject)?.let { return it }
-            // Preserve the established catalog session as a metadata fallback. Do not request play-info.
-            val bearer = legacyBearer()
-            if (bearer != null) {
-                val ts = System.currentTimeMillis().toString()
-                val path = URI(url).let { it.rawPath + "?" + it.rawQuery }
-                response = playbackRequest(url,headersFor(ts,generateSignature("GET",path,ts),bearer))
-                AdiDrakorMovieboxPlayback.metadata(response?.takeIf { it.first == 200 }?.second,subject)?.let { return it }
-            }
+            if (base != null && hasExplicitPath(base,subject)) return base
             // Public H5 detail uses the same exact subject identity; never search/fuzzy-match another title.
+            // The H5 endpoint requires the browser fetch-patch headers and fills a missing detailPath.
             val host = AdiDrakorMovieboxPlayback.webDomains.first()
             val webUrl = "$host/wefeed-h5api-bff/detail?subjectId=$subject"
-            val web = playbackRequest(webUrl,webHeaders(host,"$host/"))
-            return AdiDrakorMovieboxPlayback.metadata(web?.takeIf { it.first == 200 }?.second,subject)
+            val web =
+                AdiDrakorMovieboxPlayback.h5Get(
+                    webUrl,
+                    h5SessionHeaders(host, "${AdiDrakorMovieboxPlayback.WEB_PAGE_HOST}/"),
+                )
+            Log.d(TAG, "[PLAYBACK-H5] detail subject=$subject HTTP=${web?.first}")
+            val webMeta = AdiDrakorMovieboxPlayback.metadata(web?.takeIf { it.first == 200 }?.second,subject)
+            return when {
+                webMeta != null && base != null -> AdiDrakorMovieboxMapping.mergeMetadata(base,webMeta)
+                webMeta != null -> webMeta
+                else -> base
+            }
+        }
+
+        suspend fun recoverPath(subject: String, detail: JSONObject): String {
+            if (!subject.matches(Regex("[0-9]{1,24}"))) return ""
+            val declared = AdiDrakorMovieboxPlayback.text(detail,"subjectId")
+            if (declared.isNotBlank() && declared != subject) return ""
+            detailPaths[subject]?.takeIf { it.isNotBlank() }?.let { return it }
+            if (subject == selected.subjectId) {
+                safeDetailPath(selected.detailPath,subject).takeIf { it.isNotBlank() }?.let { return it }
+            }
+            val now=System.nanoTime()/1_000_000
+            synchronized(pathCache) {
+                pathCache[subject]?.takeIf { now-it.first in 0 until 60_000 }?.let { return it.second }
+            }
+            val titles = (listOf("title","originalTitle").map { AdiDrakorMovieboxPlayback.text(detail,it) } +
+                listOfNotNull(selected.title?.takeIf { subject == selected.subjectId }))
+                .map { it.trim().take(200) }.filter { it.isNotBlank() }.distinct().take(3)
+            if (titles.isEmpty()) return ""
+            val found = try {
+                withTimeoutOrNull(6000) {
+                    for (title in titles) {
+                        val html = catalogRequest(
+                            "https://moviebox.ph/web/searchResult?keyword=${URLEncoder.encode(title,"UTF-8")}"
+                        )
+                        val path = html?.let { AdiDrakorMovieboxMapping.catalogPage(it) }
+                            ?.firstOrNull { AdiDrakorMovieboxPlayback.text(it,"subjectId") == subject }
+                            ?.let { knownPath(it,subject) }.orEmpty()
+                        if (path.isNotBlank()) return@withTimeoutOrNull path
+                    }
+                    null
+                }
+            } catch (e: CancellationException) { throw e
+            } catch (_: Exception) { null } ?: return ""
+            synchronized(pathCache) {
+                if (pathCache.size>=64) pathCache.remove(pathCache.keys.first())
+                pathCache[subject] = (System.nanoTime()/1_000_000) to found
+            }
+            return found
         }
 
         val labelCounts=mutableMapOf<String,Int>()
@@ -564,7 +694,17 @@ internal class AdiDrakorMovieboxEngine(private val name: String, private val tmd
                 if(valid==null) { failedUrls+=cacheKey;continue }
                 validatedUrls[cacheKey]=valid.format;completedGroups+=group
                 val captionKey=subject to stream.id
-                if(stream.id.isNotBlank() && captionKey !in captionIds) captionIds[captionKey]=stream.audio
+                if(stream.id.isNotBlank() && captionKey !in captionIds) {
+                    captionIds[captionKey]=stream.audio
+                    captionFormats[captionKey] =
+                        when {
+                            valid.format == AdiDrakorMovieboxPlayback.Format.DASH ||
+                                stream.format.equals("DASH", true) -> "DASH"
+                            valid.format == AdiDrakorMovieboxPlayback.Format.HLS ||
+                                stream.format.equals("HLS", true) -> "HLS"
+                            else -> "MP4"
+                        }
+                }
                 val key=AdiDrakorMovieboxPlayback.key(stream)
                 if(key in choices) continue
                 val choice=PlaybackChoice(stream,headers,referer,valid.format)
@@ -600,8 +740,9 @@ internal class AdiDrakorMovieboxEngine(private val name: String, private val tmd
         for ((subject,audio,initialDetail) in orderedSubjects) {
             val meta = if (subject == selected.subjectId) initialDetail else metadata(subject)
             val detail = meta ?: initialDetail ?: JSONObject()
-            val path = AdiDrakorMovieboxPlayback.detailPath(detail,subject)
+            val path = knownPath(detail,subject).ifBlank { recoverPath(subject,detail) }
             Log.d(TAG,"[PLAYBACK-H5] subject=$subject metadata=${meta != null} detailPathAvailable=${path.isNotBlank()} se=$se ep=$ep")
+            if (path.isNotBlank()) detailPaths[subject] = path
             val encodedPath = URLEncoder.encode(path,"UTF-8")
             val webDetail = AdiDrakorMovieboxPlayback.text(detail,"detailUrl")
             val fromDetail = if (AdiDrakorMovieboxPlayback.http(webDetail)) URI(webDetail).let { "${it.scheme}://${it.host}" } else null
@@ -611,13 +752,19 @@ internal class AdiDrakorMovieboxEngine(private val name: String, private val tmd
             for (host in hosts) {
                 val url = "$host/wefeed-h5api-bff/subject/play?${query(subject)}&detailPath=$encodedPath" +
                     "&streamSignType=1&supportCodecs%5Bhevc%5D=1&supportCodecs%5Bh264%5D=1"
-                val referer = "$host/movies/$encodedPath?id=$subject&type=/movie/detail&detailSe=&detailEp=&lang=en"
+                // The play endpoint ignores/rejects play-host referers; browser pages live on
+                // movieboxhd.net and media CDNs accept that same page origin.
+                val referer =
+                    "${AdiDrakorMovieboxPlayback.WEB_PAGE_HOST}/movies/$encodedPath?id=$subject" +
+                        "&type=/movie/detail&detailSe=&detailEp=&lang=en"
                 diagnostic("H5-PLAY-REQUEST","H5_REQUEST",subject)
-                val response = playbackRequest(url,webHeaders(host,referer))
+                val response = AdiDrakorMovieboxPlayback.h5Get(url, h5SessionHeaders(host, referer))
                 if(response==null) { diagnostic("H5-PLAY-RESPONSE","H5_REQUEST_FAILED",subject);continue }
+                Log.d(TAG, "[PLAYBACK-H5] play host=${URI(host).host} subject=$subject HTTP=${response.first}")
                 diagnostic("H5-PLAY-RESPONSE",if(response.first==200) "H5_RESPONSE" else "H5_REQUEST_FAILED",subject,
                     event=AdiDrakorMovieboxMedia.Event("H5-PLAY-RESPONSE","",java.net.URI(host).host,response.first))
-                if (response.first == 200 && collectStreams(response.second,subject,host,referer,audio,
+                if (response.first == 200 && collectStreams(response.second,subject,
+                        AdiDrakorMovieboxPlayback.WEB_PAGE_HOST,referer,audio,
                         if (subject == selected.subjectId) originalLanguage else "") > 0) {
                     preferredHost = host
                     break
@@ -637,6 +784,20 @@ internal class AdiDrakorMovieboxEngine(private val name: String, private val tmd
         // Each validated stream/resource ID owns its captions; the selected serial index is unchanged.
         for ((identity,audio) in captionIds) {
             val (subject,stream) = identity
+            val suffix =
+                audio.takeIf { it.isNotBlank() }
+                    ?.let { " (${AdiDrakorMovieboxPlayback.audioName(it)})" }
+                    .orEmpty()
+            var hasCaptions = false
+            suspend fun emit(raw: String) {
+                val entries = AdiDrakorMovieboxPlayback.captionEntries(raw)
+                if (entries.isEmpty()) return
+                hasCaptions = true
+                entries.forEach { (language,url) ->
+                    if (subtitleUrls.add(url))
+                        subtitleCallback(newSubtitleFile(language + suffix,url))
+                }
+            }
             val params = listOf(
                 "get-stream-captions" to "streamId=${URLEncoder.encode(stream,"UTF-8")}&subjectId=$subject",
                 "get-ext-captions" to "episode=0&resourceId=${URLEncoder.encode(stream,"UTF-8")}&subjectId=$subject")
@@ -652,9 +813,31 @@ internal class AdiDrakorMovieboxEngine(private val name: String, private val tmd
                     }
                 }
                 if (response == null || response.first != 200) continue
-                try { AdiDrakorMovieboxPlayback.captionEntries(response.second).forEach { (language,url) ->
-                    if (subtitleUrls.add(url)) subtitleCallback(newSubtitleFile(language + audio.takeIf { it.isNotBlank() }?.let { " (${AdiDrakorMovieboxPlayback.audioName(it)})" }.orEmpty(),url))
-                } } catch (_: Exception) { Log.d(TAG,"[SUBTITLE] invalid $endpoint response") }
+                try { emit(response.second) } catch (_: Exception) { Log.d(TAG,"[SUBTITLE] invalid $endpoint response") }
+            }
+            // The H5 caption endpoint is keyed by the stream resource ID and playback format.
+            if (!hasCaptions) {
+                val detailPath = detailPaths[subject].orEmpty()
+                val captionFormat = captionFormats[identity]
+                if (detailPath.isNotBlank() && !captionFormat.isNullOrBlank()) {
+                    val encodedPath = URLEncoder.encode(detailPath,"UTF-8")
+                    val captionReferer =
+                        "${AdiDrakorMovieboxPlayback.WEB_PAGE_HOST}/movies/$encodedPath?id=$subject" +
+                            "&type=/movie/detail&detailSe=&detailEp=&lang=en"
+                    val captionUrl =
+                        "${AdiDrakorMovieboxPlayback.WEB_PAGE_HOST}/wefeed-h5api-bff/subject/caption" +
+                            "?format=$captionFormat&id=${URLEncoder.encode(stream,"UTF-8")}" +
+                            "&subjectId=$subject&detailPath=$encodedPath"
+                    val response =
+                        AdiDrakorMovieboxPlayback.h5Get(
+                            captionUrl,
+                            h5SessionHeaders(AdiDrakorMovieboxPlayback.WEB_PAGE_HOST, captionReferer),
+                        )
+                    if (response?.first == 200) {
+                        try { emit(response.second) } catch (_: Exception) { Log.d(TAG,"[SUBTITLE] invalid H5 caption response") }
+                    }
+                    Log.d(TAG,"[SUBTITLE] H5 subject=$subject HTTP=${response?.first}")
+                }
             }
         }
         if (choices.isEmpty()) Log.e(TAG,"[PLAYBACK-H5] no validated resource subject=${selected.subjectId} se=$se ep=$ep")
@@ -687,10 +870,7 @@ internal class AdiDrakorMovieboxEngine(private val name: String, private val tmd
                     }
                     val catalog="https://moviebox.ph"
                     val catalogRows=java.util.concurrent.ConcurrentHashMap<String,JSONObject>()
-                    val webHeaders=mapOf("User-Agent" to AdiDrakorMovieboxPlayback.WEB_UA,"Referer" to "$catalog/")
-                    suspend fun page(url: String): String? = withTimeoutOrNull(6000) {
-                        playbackRequest(url,webHeaders)?.takeIf { it.first==200 }?.second
-                    }
+                    suspend fun page(url: String): String? = withTimeoutOrNull(6000) { catalogRequest(url) }
                     val primaryPublic=async {
                         val title=titles.first()
                         val key="search:$type:${tmdbId.orEmpty()}:$title"
@@ -833,7 +1013,15 @@ internal class AdiDrakorMovieboxEngine(private val name: String, private val tmd
                         if(editions.isEmpty()) break
                         for(edition in editions) {
                             attempted+=edition.subject.id
-                            val selected=EpData(edition.subject.id,if(type==1) 0 else season!!,if(type==1) 0 else episode!!,type)
+                            val selected=EpData(
+                                edition.subject.id,
+                                if(type==1) 0 else season!!,
+                                if(type==1) 0 else episode!!,
+                                type,
+                                title=edition.subject.title.takeIf { it.isNotBlank() }
+                                    ?: AdiDrakorMovieboxPlayback.text(edition.metadata,"title").takeIf { it.isNotBlank() },
+                                detailPath=knownPath(edition.metadata,edition.subject.id).takeIf { it.isNotBlank() }
+                            )
                             val context=mapOf(edition.subject.id to AdiDrakorMovieboxMapping.playbackMetadata(edition.metadata))
                             var h5Reason="H5_NO_STREAM"
                             val played=loadLinks(with(AppUtils) { selected.toJson() },false,subtitleCallback,callback,context,mediaSession) { stage ->

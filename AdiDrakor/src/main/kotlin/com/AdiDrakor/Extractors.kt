@@ -77,7 +77,7 @@ internal class MultiSource(private val tmdbKey: String,
     }
     @Suppress("DEPRECATION", "DEPRECATION_ERROR")
     private fun labeled(group: String, l: ExtractorLink): ExtractorLink {
-        val label=l.name.removePrefix("Moviebox • ").ifBlank { "Auto" }
+        val label=l.name.removePrefix("MovieBox • ").removePrefix("Moviebox • ").ifBlank { "Auto" }
         return ExtractorLink(source=group,name="$group • $label",url=l.url,referer=l.referer,
             quality=l.quality,headers=l.headers,extractorData=l.extractorData,type=l.type,audioTracks=l.audioTracks)
     }
