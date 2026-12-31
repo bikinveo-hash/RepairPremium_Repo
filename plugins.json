@@ -65,13 +65,13 @@
   {
     "url": "https://raw.githubusercontent.com/bikinveo-hash/RepairPremium_Repo/builds/AdiXtream.cs3",
     "status": 1,
-    "version": 37,
+    "version": 38,
     "name": "AdiXtream",
     "internalName": "AdiXtream",
     "authors": [
       "aldry84"
     ],
-    "fileSize": 340224,
+    "fileSize": 355362,
     "repositoryUrl": "https://github.com/bikinveo-hash/RepairPremium_Repo",
     "language": "id",
     "tvTypes": [
@@ -81,7 +81,7 @@
     ],
     "iconUrl": "https://raw.githubusercontent.com/michat88/Zaneta/aa97004f4d1d74ed69245e56da2c6ad3293b6106/Icons/Adi.png",
     "apiVersion": 1,
-    "fileHash": "sha256-ba35e38a744db4dac79d9238160d5b87be66bb5e7cf9582008e5c862a67673d7"
+    "fileHash": "sha256-b7e07e86fe08cfb38aeaec1d7ca358f4a4cfe20af09fcf838d9dfc83f183a66a"
   },
   {
     "url": "https://raw.githubusercontent.com/bikinveo-hash/RepairPremium_Repo/builds/Eporner.cs3",
