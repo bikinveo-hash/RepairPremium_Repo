@@ -547,13 +547,14 @@ internal class Adicinemax21MovieboxEngine(private val name: String, private val 
             }
             return normalBearer
         }
-        fun h5SessionHeaders(host: String, referer: String): Headers =
+        fun h5SessionHeaders(host: String, referer: String, play: Boolean = false): Headers =
             Adicinemax21MovieboxPlayback.h5Headers(
                 referer,
                 // API bearer is never forwarded to third-party web aliases or media.
                 if (host == Adicinemax21MovieboxPlayback.webDomains.first() && modernBearer != null)
                     "Bearer $modernBearer"
                 else null,
+                play,
             )
         suspend fun metadata(subject: String): JSONObject? {
             val provided = metadataContext[subject]?.takeIf { Adicinemax21MovieboxPlayback.text(it,"subjectId")==subject }
@@ -750,7 +751,8 @@ internal class Adicinemax21MovieboxEngine(private val name: String, private val 
                 Adicinemax21MovieboxPlayback.webDomains).distinct()
             // A failed/empty alias must not hide H5 sources on later aliases, including dubbed subjects.
             for (host in hosts) {
-                val url = "$host/wefeed-h5api-bff/subject/play?${query(subject)}&detailPath=$encodedPath" +
+                val url = "$host/wefeed-h5api-bff/subject/play?${query(subject)}&seep=all" +
+                    "&detailPath=$encodedPath" +
                     "&streamSignType=1&supportCodecs%5Bhevc%5D=1&supportCodecs%5Bh264%5D=1"
                 // The play endpoint ignores/rejects play-host referers; browser pages live on
                 // movieboxhd.net and media CDNs accept that same page origin.
@@ -758,7 +760,7 @@ internal class Adicinemax21MovieboxEngine(private val name: String, private val 
                     "${Adicinemax21MovieboxPlayback.WEB_PAGE_HOST}/movies/$encodedPath?id=$subject" +
                         "&type=/movie/detail&detailSe=&detailEp=&lang=en"
                 diagnostic("H5-PLAY-REQUEST","H5_REQUEST",subject)
-                val response = Adicinemax21MovieboxPlayback.h5Get(url, h5SessionHeaders(host, referer))
+                val response = Adicinemax21MovieboxPlayback.h5Get(url, h5SessionHeaders(host, referer, play = true))
                 if(response==null) { diagnostic("H5-PLAY-RESPONSE","H5_REQUEST_FAILED",subject);continue }
                 Log.d(TAG, "[PLAYBACK-H5] play host=${URI(host).host} subject=$subject HTTP=${response.first}")
                 diagnostic("H5-PLAY-RESPONSE",if(response.first==200) "H5_RESPONSE" else "H5_REQUEST_FAILED",subject,
