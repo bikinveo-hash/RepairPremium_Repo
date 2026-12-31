@@ -1040,13 +1040,14 @@ class MovieBoxProvider : MainAPI() {
             }
             return normalBearer
         }
-        fun h5SessionHeaders(host: String, referer: String): Headers =
+        fun h5SessionHeaders(host: String, referer: String, play: Boolean = false): Headers =
             MovieboxPlayback.h5Headers(
                 referer,
                 // API bearer is never forwarded to third-party web aliases or media.
                 if (host == MovieboxPlayback.webDomains.first() && modernBearer != null)
                     "Bearer $modernBearer"
                 else null,
+                play,
             )
         suspend fun metadata(subject: String): JSONObject? {
             val url = "$api/wefeed-mobile-bff/subject-api/get?subjectId=$subject"
@@ -1055,24 +1056,34 @@ class MovieBoxProvider : MainAPI() {
                 modernBearer = fetchModernPlaybackBearer()
                 response = playbackRequest(url, modernPlaybackHeaders(url, modernBearer))
             }
-            MovieboxPlayback.metadata(response?.takeIf { it.first == 200 }?.second, subject)?.let {
-                return it
-            }
+            var native =
+                MovieboxPlayback.metadata(response?.takeIf { it.first == 200 }?.second, subject)
             // Preserve the established catalog session as a metadata fallback. Do not request
             // play-info.
-            val bearer = legacyBearer()
-            if (bearer != null) {
-                val ts = System.currentTimeMillis().toString()
-                val path = URI(url).let { it.rawPath + "?" + it.rawQuery }
-                response =
-                    playbackRequest(url, headersFor(ts, generateSignature("GET", path, ts), bearer))
-                MovieboxPlayback.metadata(response?.takeIf { it.first == 200 }?.second, subject)
-                    ?.let {
-                        return it
-                    }
+            if (native == null) {
+                val bearer = legacyBearer()
+                if (bearer != null) {
+                    val ts = System.currentTimeMillis().toString()
+                    val path = URI(url).let { it.rawPath + "?" + it.rawQuery }
+                    response =
+                        playbackRequest(
+                            url,
+                            headersFor(ts, generateSignature("GET", path, ts), bearer),
+                        )
+                    native =
+                        MovieboxPlayback.metadata(
+                            response?.takeIf { it.first == 200 }?.second,
+                            subject,
+                        )
+                }
+            }
+            if (native != null && playbackContext.knownPath(native, subject) != null) {
+                return native
             }
             // Public H5 detail uses the same exact subject identity; never search/fuzzy-match
             // another title. The H5 endpoint requires the browser fetch-patch headers.
+            // Native mobile metadata omits detailPath, so enrich it from H5 detail rather than
+            // discarding the native language/dubs fields.
             val host = MovieboxPlayback.webDomains.first()
             val webUrl = "$host/wefeed-h5api-bff/detail?subjectId=$subject"
             val web =
@@ -1081,7 +1092,17 @@ class MovieBoxProvider : MainAPI() {
                     h5SessionHeaders(host, "${MovieboxPlayback.WEB_PAGE_HOST}/"),
                 )
             Log.d(TAG, "[PLAYBACK-H5] detail subject=$subject HTTP=${web?.first}")
-            return MovieboxPlayback.metadata(web?.takeIf { it.first == 200 }?.second, subject)
+            val h5 = MovieboxPlayback.metadata(web?.takeIf { it.first == 200 }?.second, subject)
+            if (native != null) {
+                val base = native
+                h5?.let { webMeta ->
+                    playbackContext.knownPath(webMeta, subject)?.let { path ->
+                        base.put("detailPath", path)
+                    }
+                }
+                return base
+            }
+            return h5
         }
 
         suspend fun collectStreams(
@@ -1260,7 +1281,8 @@ class MovieBoxProvider : MainAPI() {
             // subjects.
             for (host in hosts) {
                 val url =
-                    "$host/wefeed-h5api-bff/subject/play?${query(subject)}&detailPath=$encodedPath" +
+                    "$host/wefeed-h5api-bff/subject/play?${query(subject)}&seep=all" +
+                        "&detailPath=$encodedPath" +
                         "&streamSignType=1&supportCodecs%5Bhevc%5D=1&supportCodecs%5Bh264%5D=1"
                 // The play endpoint ignores/rejects play-host referers; browser pages live on
                 // movieboxhd.net and media CDNs accept that same page origin.
@@ -1268,7 +1290,10 @@ class MovieBoxProvider : MainAPI() {
                     "${MovieboxPlayback.WEB_PAGE_HOST}/movies/$encodedPath?id=$subject" +
                         "&type=/movie/detail&detailSe=&detailEp=&lang=en"
                 val response =
-                    MovieboxPlayback.h5Get(url, h5SessionHeaders(host, referer)) ?: continue
+                    MovieboxPlayback.h5Get(
+                        url,
+                        h5SessionHeaders(host, referer, play = true),
+                    ) ?: continue
                 Log.d(TAG, "[PLAYBACK-H5] play host=${URI(host).host} subject=$subject HTTP=${response.first}")
                 if (
                     response.first == 200 &&
@@ -1464,9 +1489,14 @@ internal object MovieboxPlayback {
     private const val H5_CLIENT_INFO = "{\"timezone\":\"Asia/Calcutta\"}"
     private const val H5_GUARD_URL = "h5sec\u00a0"
     private const val H5_GUARD_THIEF = "everyday\u00a0"
+    private const val H5_PLAY_GUARD_THIEF = "everyday1\u00a0"
 
     /** Exact H5 browser headers; the trailing NBSP values are required by the play endpoint. */
-    fun h5Headers(referer: String, authorization: String? = null): Headers {
+    fun h5Headers(
+        referer: String,
+        authorization: String? = null,
+        play: Boolean = false,
+    ): Headers {
         val values =
             mutableListOf(
                 "User-Agent",
@@ -1486,6 +1516,10 @@ internal object MovieboxPlayback {
                 "x-fetch-thief",
                 H5_GUARD_THIEF,
             )
+        if (play) {
+            values += "x-fetch-thief1"
+            values += H5_PLAY_GUARD_THIEF
+        }
         if (
             !authorization.isNullOrBlank() &&
                 !authorization.contains('\r') &&
