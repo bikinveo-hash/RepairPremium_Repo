@@ -1,5 +1,6 @@
 package com.michat88
 
+import android.util.Log
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -19,9 +20,125 @@ import kotlin.coroutines.resume
 /** Playback-only schemas observed in the attached CS3 v36, not a recursive URL scraper. */
 internal object AdiFilmSemiMovieboxPlayback {
     const val WEB_UA = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36"
+    const val WEB_PAGE_HOST = "https://movieboxhd.net"
     val webDomains = listOf("https://h5-api.aoneroom.com", "https://123moviesfree.club",
         "https://movie-box.co", "https://movieboxonline.net", "https://sflix.film",
         "https://netnaija.film", "https://movieboxhd.net")
+    private const val H5_CLIENT_INFO = "{\"timezone\":\"Asia/Calcutta\"}"
+    private const val H5_GUARD_URL = "h5sec\u00a0"
+    private const val H5_GUARD_THIEF = "everyday\u00a0"
+    private const val H5_PLAY_GUARD_THIEF = "everyday1\u00a0"
+
+    /** Exact H5 browser headers; the trailing NBSP values are required by the play endpoint. */
+    fun h5Headers(referer: String, authorization: String? = null, play: Boolean = false): Headers {
+        val values =
+            mutableListOf(
+                "User-Agent",
+                WEB_UA,
+                "Referer",
+                referer,
+                "Accept",
+                "application/json",
+                "x-client-info",
+                H5_CLIENT_INFO,
+                "x-request-lang",
+                "en",
+                "x-source",
+                "",
+                "x-fetc-url",
+                H5_GUARD_URL,
+                "x-fetch-thief",
+                H5_GUARD_THIEF,
+            )
+        if (play) {
+            values += "x-fetch-thief1"
+            values += H5_PLAY_GUARD_THIEF
+        }
+        if (
+            !authorization.isNullOrBlank() &&
+                !authorization.contains('\r') &&
+                !authorization.contains('\n')
+        ) {
+            values += "Authorization"
+            values += authorization
+        }
+        return rawHeaders(values)
+    }
+
+    private fun rawHeaders(values: List<String>): Headers {
+        // OkHttp's Headers.Builder trims trailing Unicode whitespace, including U+00A0.
+        // The JVM header constructor keeps the exact bytes sent by the browser fetch patch.
+        return try {
+            if (values.size % 2 != 0 || values.any { it.contains('\r') || it.contains('\n') })
+                throw IllegalArgumentException("invalid header")
+            val constructor =
+                Headers::class.java.getDeclaredConstructor(Array<String>::class.java)
+            constructor.newInstance(values.toTypedArray()) as Headers
+        } catch (e: Exception) {
+            Log.e("MovieBox", "[PLAYBACK-H5] gagal menyusun header: ${e.javaClass.simpleName}")
+            try {
+                Headers.Builder()
+                    .apply {
+                        for (i in values.indices step 2) {
+                            val name = values[i]
+                            val value = values.getOrNull(i + 1) ?: continue
+                            if (
+                                name.isNotBlank() &&
+                                    !name.contains('\r') &&
+                                    !name.contains('\n') &&
+                                    !value.contains('\r') &&
+                                    !value.contains('\n')
+                            )
+                                add(name, value)
+                        }
+                    }
+                    .build()
+            } catch (_: Exception) {
+                Headers.Builder().build()
+            }
+        }
+    }
+
+    private val h5Client: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
+    suspend fun h5Get(url: String, headers: Headers): Pair<Int, String>? =
+        suspendCancellableCoroutine { cont ->
+            val request =
+                try {
+                    Request.Builder().url(url).headers(headers).build()
+                } catch (_: Exception) {
+                    if (cont.isActive) cont.resume(null)
+                    return@suspendCancellableCoroutine
+                }
+            val call = h5Client.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(
+                object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) cont.resume(null)
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        val result =
+                            try {
+                                response.use { r -> r.code to r.body.string() }
+                            } catch (_: Exception) {
+                                null
+                            }
+                        if (cont.isActive) cont.resume(result)
+                    }
+                }
+            )
+        }
+
     enum class Format { DASH, HLS, VIDEO }
     enum class AudioCategory(val display: String) {
         ORIGINAL("Asli"), INDONESIAN("Indonesia"), ENGLISH("Inggris"), UNSUPPORTED("")
@@ -41,9 +158,12 @@ internal object AdiFilmSemiMovieboxPlayback {
         val u = URI(url)
         u.scheme in listOf("https", "http") && !u.host.isNullOrBlank() && u.userInfo == null
     } catch (_: Exception) { false }
-    fun notice(url: String): Boolean = listOf("b164fbfb4347792950bdfbfb563d39d9",
-        "1c7de0bd3393702d9191801f15f88f8d", "9a0461bc39da389663bf3dbb17091d3f",
-        "/other/2026/09/", "/notice.mp4", "upgrade-notice").any { url.contains(it, true) }
+    private val noticePath =
+        Regex("""/other/\d{4}/\d{2}/\d{2}/""", RegexOption.IGNORE_CASE)
+    fun notice(url: String): Boolean = noticePath.containsMatchIn(url) ||
+        listOf("b164fbfb4347792950bdfbfb563d39d9",
+            "1c7de0bd3393702d9191801f15f88f8d", "9a0461bc39da389663bf3dbb17091d3f",
+            "/notice.mp4", "upgrade-notice").any { url.contains(it, true) }
     fun matches(o: JSONObject, subject: String, se: Int, ep: Int): Boolean =
         (text(o, "subjectId").let { it.isEmpty() || it == subject }) &&
         (!o.has("se") || o.optInt("se", -1) == se) &&
@@ -230,7 +350,9 @@ internal object AdiFilmSemiMovieboxPlayback {
         val root = JSONObject(raw)
         if (root.has("code") && root.optInt("code", -1) != 0) return emptyList()
         val data = root.optJSONObject("data") ?: return emptyList()
-        return objects(data.optJSONArray("extCaptions")).mapNotNull {
+        val entries = data.optJSONArray("extCaptions")?.takeIf { it.length() > 0 }
+            ?: data.optJSONArray("captions")
+        return objects(entries).mapNotNull {
             val url = text(it, "url")
             if (!http(url)) null else text(it, "lanName").ifBlank {
                 text(it, "language").ifBlank { text(it, "lan").ifBlank { "Unknown" } }
