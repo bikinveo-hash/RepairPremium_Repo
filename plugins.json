@@ -44,13 +44,13 @@
   {
     "url": "https://raw.githubusercontent.com/bikinveo-hash/RepairPremium_Repo/builds/AdiFilmSemi.cs3",
     "status": 1,
-    "version": 31,
+    "version": 32,
     "name": "AdiFilmSemi",
     "internalName": "AdiFilmSemi",
     "authors": [
       "aldry84"
     ],
-    "fileSize": 353517,
+    "fileSize": 368968,
     "repositoryUrl": "https://github.com/bikinveo-hash/RepairPremium_Repo",
     "language": "id",
     "tvTypes": [
@@ -60,7 +60,7 @@
     ],
     "iconUrl": "https://klikxxi.me/wp-content/uploads/2024/02/cropped-site-icon.png",
     "apiVersion": 1,
-    "fileHash": "sha256-a5f57e588e762a571b3fff5661e06f5a8ede52af036d1ed7848ab2ffe461b1d7"
+    "fileHash": "sha256-2acf4fbd30d9ccc4154e02ba8598d64f643d31d20b8017576df6ca2da4855252"
   },
   {
     "url": "https://raw.githubusercontent.com/bikinveo-hash/RepairPremium_Repo/builds/AdiXtream.cs3",
