@@ -2,13 +2,13 @@
   {
     "url": "https://raw.githubusercontent.com/bikinveo-hash/RepairPremium_Repo/builds/Adicinemax21.cs3",
     "status": 1,
-    "version": 38,
+    "version": 39,
     "name": "Adicinemax21",
     "internalName": "Adicinemax21",
     "authors": [
       "aldry84"
     ],
-    "fileSize": 354316,
+    "fileSize": 369594,
     "repositoryUrl": "https://github.com/bikinveo-hash/RepairPremium_Repo",
     "language": "id",
     "tvTypes": [
@@ -18,7 +18,7 @@
     ],
     "iconUrl": "https://raw.githubusercontent.com/michat88/Zaneta/aa97004f4d1d74ed69245e56da2c6ad3293b6106/Icons/Adi.png",
     "apiVersion": 1,
-    "fileHash": "sha256-9821e474761e1e58524b0aefe983714ab409fe5a10d8a9edd055e0327cc62d55"
+    "fileHash": "sha256-1abec9612015dea17464f4f8bc22fcc06e9f8b1c9e69c2c41968d2318a83835f"
   },
   {
     "url": "https://raw.githubusercontent.com/bikinveo-hash/RepairPremium_Repo/builds/AdiDrakor.cs3",
